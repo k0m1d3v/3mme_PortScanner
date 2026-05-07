@@ -1,10 +1,10 @@
 import argparse
 import sys
+import ipaddress
 from scanner import scan
 from output import print_table, save_json
 
 def parse_ports(ports_str: str) -> list[int]:
-    """Supporta '80,443', '1-1024', 'top100' o combinazioni."""
     TOP_100 = [21,22,23,25,53,80,110,135,139,143,194,443,445,
                993,995,1723,3306,3389,5432,5900,6379,8080,8443,8888]
     if ports_str == "top100":
@@ -19,31 +19,34 @@ def parse_ports(ports_str: str) -> list[int]:
             ports.add(int(part))
     return sorted(ports)
 
+def parse_targets(target_str: str) -> list[str]:
+    """Supporta singolo IP, hostname, o range CIDR (es. 192.168.1.0/24)."""
+    try:
+        network = ipaddress.ip_network(target_str, strict=False)
+        return [str(ip) for ip in network.hosts()]
+    except ValueError:
+        # Non è un CIDR, trattalo come host singolo o hostname
+        return [target_str]
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Port Scanner — by Mirko",
+        description="Port Scanner — 3mme",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Esempi:
   python main.py example.com
   python main.py 192.168.1.1 -p 1-1024
-  python main.py scanme.nmap.org -p top100 --output scan.json
-  python main.py 10.0.0.1 -p 80,443,8080 -t 0.5 --threads 200
+  python main.py 192.168.1.0/24 -p top100 --no-banner
+  python main.py 10.0.0.0/24 -p 22,80,443 --output scan.json
         """
     )
-    parser.add_argument("target", help="Host o IP da scansionare")
-    parser.add_argument("-p", "--ports", default="top100",
-                        help="Porte: '80,443', '1-1024', 'top100' (default)")
-    parser.add_argument("-t", "--timeout", type=float, default=1.0,
-                        help="Timeout per porta in secondi (default: 1.0)")
-    parser.add_argument("--threads", type=int, default=100,
-                        help="Thread concorrenti (default: 100)")
-    parser.add_argument("--no-banner", action="store_true",
-                        help="Disabilita il banner grabbing")
-    parser.add_argument("--show-closed", action="store_true",
-                        help="Mostra anche le porte chiuse/filtrate")
-    parser.add_argument("--output", metavar="FILE",
-                        help="Salva i risultati in JSON")
+    parser.add_argument("target", help="Host, IP o range CIDR (es. 192.168.1.0/24)")
+    parser.add_argument("-p", "--ports", default="top100")
+    parser.add_argument("-t", "--timeout", type=float, default=1.0)
+    parser.add_argument("--threads", type=int, default=100)
+    parser.add_argument("--no-banner", action="store_true")
+    parser.add_argument("--show-closed", action="store_true")
+    parser.add_argument("--output", metavar="FILE")
 
     args = parser.parse_args()
 
@@ -53,24 +56,76 @@ Esempi:
         print(f"[!] Errore nelle porte: {e}")
         sys.exit(1)
 
-    print(f"[*] Scansione di {args.target} su {len(ports)} porte...")
+    targets = parse_targets(args.target)
+    is_network_scan = len(targets) > 1
 
-    try:
-        result = scan(
-            target=args.target,
-            ports=ports,
-            timeout=args.timeout,
-            threads=args.threads,
-            grab_banners=not args.no_banner,
-        )
-    except ValueError as e:
-        print(f"[!] {e}")
-        sys.exit(1)
+    if is_network_scan:
+        print(f"[*] Network scan: {len(targets)} host, {len(ports)} porte ciascuno")
+        print(f"[*] Stima: fino a {len(targets) * len(ports)} connessioni totali\n")
 
-    print_table(result, show_closed=args.show_closed)
+    all_results = []
 
-    if args.output:
-        save_json(result, args.output)
+    for i, target in enumerate(targets, 1):
+        if is_network_scan:
+            print(f"[{i}/{len(targets)}] Scansione {target}...", end=" ", flush=True)
+        else:
+            print(f"[*] Scansione di {target} su {len(ports)} porte...")
+
+        try:
+            result = scan(
+                target=target,
+                ports=ports,
+                timeout=args.timeout,
+                threads=args.threads,
+                grab_banners=not args.no_banner,
+            )
+
+            if is_network_scan:
+                open_count = len(result["open"])
+                if open_count > 0:
+                    print(f"{open_count} porte aperte")
+                    print_table(result, show_closed=False)
+                else:
+                    print("nessuna porta aperta")
+            else:
+                print_table(result, show_closed=args.show_closed)
+
+            all_results.append(result)
+
+        except ValueError as e:
+            if is_network_scan:
+                print(f"errore ({e})")
+            else:
+                print(f"[!] {e}")
+
+    if args.output and all_results:
+        save_network_json(all_results, args.output)
+
+def save_network_json(all_results: list, filepath: str) -> None:
+    """Salva i risultati di più host in un unico JSON."""
+    import json
+    from datetime import datetime
+    from dataclasses import asdict
+
+    output = {
+        "meta": {
+            "timestamp": datetime.utcnow().isoformat() + "Z",
+            "total_hosts": len(all_results),
+            "hosts_with_open_ports": sum(1 for r in all_results if r["open"]),
+        },
+        "hosts": [
+            {
+                "target": r["target"],
+                "ip": r["ip"],
+                "open_ports": [asdict(p) for p in r["open"]],
+            }
+            for r in all_results if r["open"]
+        ]
+    }
+
+    with open(filepath, "w") as f:
+        json.dump(output, f, indent=2)
+    print(f"\n[+] Report salvato in: {filepath}")
 
 if __name__ == "__main__":
     main()
