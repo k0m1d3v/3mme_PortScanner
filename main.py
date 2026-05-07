@@ -1,7 +1,7 @@
 import argparse
 import sys
 import ipaddress
-from scanner import scan
+from scanner import scan, scan_udp, COMMON_UDP_SERVICES
 from output import print_table, save_json
 
 def parse_ports(ports_str: str) -> list[int]:
@@ -25,7 +25,6 @@ def parse_targets(target_str: str) -> list[str]:
         network = ipaddress.ip_network(target_str, strict=False)
         return [str(ip) for ip in network.hosts()]
     except ValueError:
-        # Non è un CIDR, trattalo come host singolo o hostname
         return [target_str]
 
 def main():
@@ -38,6 +37,8 @@ Esempi:
   python main.py 192.168.1.1 -p 1-1024
   python main.py 192.168.1.0/24 -p top100 --no-banner
   python main.py 10.0.0.0/24 -p 22,80,443 --output scan.json
+  python main.py 8.8.8.8 --udp -p 53 -t 2.0
+  python main.py scanme.nmap.org --udp -t 2.0
         """
     )
     parser.add_argument("target", help="Host, IP o range CIDR (es. 192.168.1.0/24)")
@@ -47,20 +48,27 @@ Esempi:
     parser.add_argument("--no-banner", action="store_true")
     parser.add_argument("--show-closed", action="store_true")
     parser.add_argument("--output", metavar="FILE")
+    parser.add_argument("--udp", action="store_true",
+                        help="Modalità UDP invece di TCP")
 
     args = parser.parse_args()
 
-    try:
-        ports = parse_ports(args.ports)
-    except ValueError as e:
-        print(f"[!] Errore nelle porte: {e}")
-        sys.exit(1)
+    # Determina le porte
+    if args.udp and args.ports == "top100":
+        ports = list(COMMON_UDP_SERVICES.keys())
+    else:
+        try:
+            ports = parse_ports(args.ports)
+        except ValueError as e:
+            print(f"[!] Errore nelle porte: {e}")
+            sys.exit(1)
 
     targets = parse_targets(args.target)
     is_network_scan = len(targets) > 1
+    proto = "UDP" if args.udp else "TCP"
 
     if is_network_scan:
-        print(f"[*] Network scan: {len(targets)} host, {len(ports)} porte ciascuno")
+        print(f"[*] Network scan {proto}: {len(targets)} host, {len(ports)} porte ciascuno")
         print(f"[*] Stima: fino a {len(targets) * len(ports)} connessioni totali\n")
 
     all_results = []
@@ -69,16 +77,24 @@ Esempi:
         if is_network_scan:
             print(f"[{i}/{len(targets)}] Scansione {target}...", end=" ", flush=True)
         else:
-            print(f"[*] Scansione di {target} su {len(ports)} porte...")
+            print(f"[*] Scansione {proto} di {target} su {len(ports)} porte...")
 
         try:
-            result = scan(
-                target=target,
-                ports=ports,
-                timeout=args.timeout,
-                threads=args.threads,
-                grab_banners=not args.no_banner,
-            )
+            if args.udp:
+                result = scan_udp(
+                    target=target,
+                    ports=ports,
+                    timeout=args.timeout if args.timeout != 1.0 else 2.0,
+                    threads=args.threads,
+                )
+            else:
+                result = scan(
+                    target=target,
+                    ports=ports,
+                    timeout=args.timeout,
+                    threads=args.threads,
+                    grab_banners=not args.no_banner,
+                )
 
             if is_network_scan:
                 open_count = len(result["open"])
@@ -104,12 +120,12 @@ Esempi:
 def save_network_json(all_results: list, filepath: str) -> None:
     """Salva i risultati di più host in un unico JSON."""
     import json
-    from datetime import datetime
+    from datetime import datetime, timezone
     from dataclasses import asdict
 
     output = {
         "meta": {
-            "timestamp": datetime.utcnow().isoformat() + "Z",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "total_hosts": len(all_results),
             "hosts_with_open_ports": sum(1 for r in all_results if r["open"]),
         },
